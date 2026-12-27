@@ -29,6 +29,9 @@ export const metadata: Metadata = {
   },
   description:
     "Upload documents and URLs once, then chat with, customize, or embed your context-grounded AI assistant anywhere.",
+  verification: {
+    google: "d-cFoeu3QgaOL95u0Ptq-iqB5O3x8bpQtdH-RUQOa2w",
+  },
 };
 
 export const viewport: Viewport = {
