@@ -20,6 +20,7 @@ export async function updateSession(request: NextRequest) {
   if (
     pathname.startsWith("/api/stripe/webhook") ||
     pathname.startsWith("/api/embed") ||
+    pathname.startsWith("/api/v1/") ||
     pathname.startsWith("/embed/")
   ) {
     return supabaseResponse;

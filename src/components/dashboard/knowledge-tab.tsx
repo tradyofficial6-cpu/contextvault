@@ -8,6 +8,7 @@ import {
   FileUp,
   Globe,
   Loader2,
+  RefreshCw,
   Sparkles,
   Trash2,
   Type,
@@ -17,8 +18,12 @@ import { FREE_SOURCE_LIMIT } from "@/lib/constants";
 import { formatChars, formatRelativeTime } from "@/lib/format";
 
 interface KnowledgeTabProps {
+  vaultId: string;
+  vaultName: string;
   sources: KnowledgeSource[];
+  totalAccountSources: number;
   plan: PlanTier;
+  byokActive: boolean;
   onSourcesChange: (sources: KnowledgeSource[]) => void;
   onUpgradeClick: () => void;
 }
@@ -26,8 +31,12 @@ interface KnowledgeTabProps {
 type IngestMode = "file" | "url" | "text";
 
 export function KnowledgeTab({
+  vaultId,
+  vaultName,
   sources,
+  totalAccountSources,
   plan,
+  byokActive,
   onSourcesChange,
   onUpgradeClick,
 }: KnowledgeTabProps) {
@@ -39,11 +48,13 @@ export function KnowledgeTab({
   const [isDragging, setIsDragging] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [resyncingId, setResyncingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const atFreeLimit = plan !== "pro" && sources.length >= FREE_SOURCE_LIMIT;
+  const atFreeLimit =
+    plan !== "pro" && !byokActive && totalAccountSources >= FREE_SOURCE_LIMIT;
 
   const handleFilePick = (picked: File | null) => {
     setError(null);
@@ -73,7 +84,7 @@ export function KnowledgeTab({
 
     if (atFreeLimit) {
       setError(
-        `Free plan allows up to ${FREE_SOURCE_LIMIT} knowledge sources. Delete a source or upgrade to Pro.`
+        `Free plan allows up to ${FREE_SOURCE_LIMIT} knowledge sources. Delete a source, enable BYOK, or upgrade to Pro.`
       );
       return;
     }
@@ -89,6 +100,7 @@ export function KnowledgeTab({
         }
         const formData = new FormData();
         formData.append("file", file);
+        formData.append("vaultId", vaultId);
         if (title.trim()) formData.append("title", title.trim());
         res = await fetch("/api/ingest", {
           method: "POST",
@@ -96,7 +108,7 @@ export function KnowledgeTab({
         });
       } else if (mode === "url") {
         if (!url.trim()) {
-          setError("Please paste a valid http:// or https:// URL.");
+          setError("Please paste a valid webpage or sitemap.xml URL.");
           return;
         }
         res = await fetch("/api/ingest", {
@@ -104,6 +116,7 @@ export function KnowledgeTab({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             type: "url",
+            vaultId,
             url: url.trim(),
             title: title.trim() || undefined,
           }),
@@ -118,6 +131,7 @@ export function KnowledgeTab({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             type: "text",
+            vaultId,
             text: rawText.trim(),
             title: title.trim() || "Untitled Note",
           }),
@@ -129,15 +143,31 @@ export function KnowledgeTab({
         throw new Error(data.error || "Failed to index knowledge source.");
       }
 
-      if (data.source) {
-        onSourcesChange([data.source, ...sources]);
+      const added: KnowledgeSource[] = Array.isArray(data.sources)
+        ? data.sources
+        : data.source
+          ? [data.source]
+          : [];
+
+      if (added.length > 0) {
+        onSourcesChange([...added, ...sources]);
       }
 
-      setSuccess(
-        `Indexed "${data.source?.title ?? "source"}" into ${
-          data.source?.chunk_count ?? 0
-        } searchable vector chunks.`
-      );
+      if (data.sitemap) {
+        const failedCount = data.sitemap.failed?.length ?? 0;
+        setSuccess(
+          `Crawled sitemap: indexed ${data.sitemap.indexed} of ${data.sitemap.discovered} page(s)${
+            failedCount > 0 ? ` (${failedCount} skipped)` : ""
+          } into ${vaultName}.`
+        );
+      } else {
+        setSuccess(
+          `Indexed "${data.source?.title ?? "source"}" into ${
+            data.source?.chunk_count ?? 0
+          } searchable vector chunks.`
+        );
+      }
+
       setTitle("");
       setUrl("");
       setRawText("");
@@ -147,6 +177,33 @@ export function KnowledgeTab({
       setError(err instanceof Error ? err.message : "Ingestion failed.");
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleResync = async (source: KnowledgeSource) => {
+    setError(null);
+    setSuccess(null);
+    setResyncingId(source.id);
+    try {
+      const res = await fetch(`/api/sources/${source.id}/resync`, {
+        method: "POST",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || "Failed to re-sync URL.");
+      }
+      if (data.source) {
+        onSourcesChange(
+          sources.map((s) => (s.id === source.id ? data.source : s))
+        );
+        setSuccess(
+          `Re-synced "${data.source.title}" (${data.source.chunk_count} fresh vector chunks).`
+        );
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not re-sync source.");
+    } finally {
+      setResyncingId(null);
     }
   };
 
@@ -170,15 +227,15 @@ export function KnowledgeTab({
 
   return (
     <div className="mx-auto w-full max-w-4xl space-y-6 p-4 sm:p-6">
-      {/* Header + Limit Counter */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold tracking-tight text-zinc-100">
-            Knowledge Base
+            Knowledge Base · {vaultName}
           </h2>
           <p className="mt-0.5 text-sm text-zinc-400">
-            Upload docs or scrape URLs. Every source is split into 800-char overlapping
-            chunks and indexed in <code className="font-mono text-xs text-zinc-300">pgvector</code>.
+            Upload files, paste a single URL, or crawl a{" "}
+            <code className="font-mono text-xs text-zinc-300">sitemap.xml</code>{" "}
+            (up to 15 pages).
           </p>
         </div>
 
@@ -190,9 +247,9 @@ export function KnowledgeTab({
                 : "border-zinc-700 bg-[#18181B] text-zinc-300"
             }`}
           >
-            {plan === "pro"
-              ? `${sources.length} sources · Unlimited`
-              : `${sources.length} / ${FREE_SOURCE_LIMIT} free sources`}
+            {plan === "pro" || byokActive
+              ? `${sources.length} in vault · Unlimited`
+              : `${totalAccountSources} / ${FREE_SOURCE_LIMIT} free sources`}
           </span>
           {atFreeLimit && (
             <button
@@ -209,10 +266,10 @@ export function KnowledgeTab({
 
       {/* Ingest Card */}
       <div className="rounded-2xl border border-zinc-800 bg-[#18181B] p-5">
-        <div className="mb-4 flex flex-wrap gap-1.5 rounded-xl border border-zinc-800 bg-[#09090B] p-1 w-fit">
+        <div className="mb-4 flex w-fit flex-wrap gap-1.5 rounded-xl border border-zinc-800 bg-[#09090B] p-1">
           {[
             { id: "file" as const, label: "Upload File", icon: FileUp },
-            { id: "url" as const, label: "Website URL", icon: Globe },
+            { id: "url" as const, label: "URL or Sitemap", icon: Globe },
             { id: "text" as const, label: "Paste Text", icon: Type },
           ].map((tab) => {
             const Icon = tab.icon;
@@ -227,8 +284,8 @@ export function KnowledgeTab({
                 }}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer ${
                   mode === tab.id
-                    ? "bg-cyan-500/15 text-cyan-300 border border-cyan-500/30"
-                    : "text-zinc-400 hover:text-zinc-200 border border-transparent"
+                    ? "border border-cyan-500/30 bg-cyan-500/15 text-cyan-300"
+                    : "border border-transparent text-zinc-400 hover:text-zinc-200"
                 }`}
               >
                 <Icon className="h-3.5 w-3.5" />
@@ -253,7 +310,7 @@ export function KnowledgeTab({
               onChange={(e) => setTitle(e.target.value)}
               placeholder={
                 mode === "url"
-                  ? "e.g., Product Documentation"
+                  ? "Auto-detected from page title (ignored for sitemaps)"
                   : mode === "text"
                     ? "e.g., Company Brand Voice Notes"
                     : "Auto-filled from filename"
@@ -275,7 +332,7 @@ export function KnowledgeTab({
                 handleFilePick(e.dataTransfer.files?.[0] ?? null);
               }}
               onClick={() => fileInputRef.current?.click()}
-              className={`flex flex-col items-center justify-center rounded-xl border border-dashed px-4 py-8 text-center transition-colors cursor-pointer ${
+              className={`flex cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed px-4 py-8 text-center transition-colors ${
                 isDragging
                   ? "border-cyan-400 bg-cyan-500/10"
                   : "border-zinc-700 bg-[#09090B] hover:border-zinc-600"
@@ -315,7 +372,7 @@ export function KnowledgeTab({
                 htmlFor="source-url"
                 className="mb-1.5 block text-xs font-medium text-zinc-300"
               >
-                Public URL to scrape & index
+                Webpage URL or sitemap.xml
               </label>
               <input
                 id="source-url"
@@ -323,11 +380,13 @@ export function KnowledgeTab({
                 required
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
-                placeholder="https://example.com/docs/getting-started"
+                placeholder="https://example.com/docs or https://example.com/sitemap.xml"
                 className="w-full rounded-xl border border-zinc-800 bg-[#09090B] px-3.5 py-2.5 text-sm text-zinc-100 placeholder:text-zinc-500 outline-none focus:border-cyan-500/60"
               />
               <p className="mt-1.5 text-[11px] text-zinc-500">
-                Strips navigation, scripts, and footers before chunking. Private/local IPs are blocked.
+                Single pages scrape and index immediately. URLs ending in{" "}
+                <code className="font-mono text-zinc-400">.xml</code> or containing{" "}
+                <code className="font-mono text-zinc-400">sitemap</code> crawl up to 15 pages automatically.
               </p>
             </div>
           )}
@@ -370,17 +429,17 @@ export function KnowledgeTab({
             <button
               type="submit"
               disabled={submitting || atFreeLimit}
-              className="inline-flex items-center gap-2 rounded-xl bg-cyan-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-50 cursor-pointer"
+              className="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-cyan-500 px-4 py-2.5 text-sm font-semibold text-zinc-950 transition-colors hover:bg-cyan-400 disabled:cursor-not-allowed disabled:opacity-50"
             >
               {submitting ? (
                 <>
                   <Loader2 className="h-4 w-4 animate-spin" />
-                  Chunking & embedding...
+                  {mode === "url" ? "Crawling & embedding..." : "Chunking & embedding..."}
                 </>
               ) : (
                 <>
                   <FileUp className="h-4 w-4" />
-                  Index Source
+                  {mode === "url" ? "Index URL / Sitemap" : "Index Source"}
                 </>
               )}
             </button>
@@ -405,11 +464,10 @@ export function KnowledgeTab({
               <FileText className="h-5 w-5" />
             </div>
             <p className="mt-3 text-sm font-medium text-zinc-200">
-              No knowledge sources yet
+              No sources in {vaultName} yet
             </p>
             <p className="mt-1 max-w-sm text-xs text-zinc-500">
-              Upload your first PDF, Markdown file, or URL above to start grounding
-              AI answers with real citations.
+              Upload your first PDF, Markdown file, webpage URL, or sitemap above.
             </p>
           </div>
         ) : (
@@ -440,7 +498,11 @@ export function KnowledgeTab({
                       <span>·</span>
                       <span>{formatChars(source.char_count)}</span>
                       <span>·</span>
-                      <span>{formatRelativeTime(source.created_at)}</span>
+                      <span>
+                        {source.last_synced_at
+                          ? `Synced ${formatRelativeTime(source.last_synced_at)}`
+                          : formatRelativeTime(source.created_at)}
+                      </span>
                     </div>
                     {source.source_url && (
                       <a
@@ -455,19 +517,38 @@ export function KnowledgeTab({
                   </div>
                 </div>
 
-                <button
-                  type="button"
-                  onClick={() => handleDelete(source.id)}
-                  disabled={deletingId === source.id}
-                  aria-label={`Delete ${source.title}`}
-                  className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-transparent text-zinc-500 transition-colors hover:border-red-500/30 hover:bg-red-500/10 hover:text-red-400 disabled:opacity-50 cursor-pointer"
-                >
-                  {deletingId === source.id ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Trash2 className="h-4 w-4" />
+                <div className="flex shrink-0 items-center gap-1">
+                  {source.source_type === "url" && source.source_url && (
+                    <button
+                      type="button"
+                      onClick={() => void handleResync(source)}
+                      disabled={resyncingId === source.id}
+                      title="Re-sync live URL"
+                      aria-label={`Re-sync ${source.title}`}
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-transparent text-zinc-400 transition-colors hover:border-cyan-500/30 hover:bg-cyan-500/10 hover:text-cyan-300 disabled:opacity-50 cursor-pointer"
+                    >
+                      <RefreshCw
+                        className={`h-4 w-4 ${
+                          resyncingId === source.id ? "animate-spin text-cyan-400" : ""
+                        }`}
+                      />
+                    </button>
                   )}
-                </button>
+
+                  <button
+                    type="button"
+                    onClick={() => void handleDelete(source.id)}
+                    disabled={deletingId === source.id}
+                    aria-label={`Delete ${source.title}`}
+                    className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-transparent text-zinc-500 transition-colors hover:border-red-500/30 hover:bg-red-500/10 hover:text-red-400 disabled:opacity-50 cursor-pointer"
+                  >
+                    {deletingId === source.id ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-4 w-4" />
+                    )}
+                  </button>
+                </div>
               </li>
             ))}
           </ul>

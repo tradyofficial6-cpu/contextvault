@@ -11,22 +11,22 @@ export const metadata = {
   title: "ContextVault Assistant",
 };
 
-export default async function EmbedWidgetPage({
+export default async function EmbedVaultWidgetPage({
   params,
 }: {
-  params: Promise<{ userId: string }>;
+  params: Promise<{ vaultId: string }>;
 }) {
-  const { userId } = await params;
+  const { vaultId } = await params;
 
-  if (!isValidUuid(userId)) {
+  if (!isValidUuid(vaultId)) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-[#09090B] p-6 text-center text-zinc-300">
         <AlertCircle className="h-8 w-8 text-zinc-500" />
         <p className="mt-3 text-sm font-medium text-zinc-100">
-          Invalid assistant ID
+          Invalid vault ID
         </p>
         <p className="mt-1 text-xs text-zinc-500">
-          Verify the embed snippet URL points to a valid ContextVault user ID.
+          Verify the embed snippet URL points to a valid ContextVault vault ID.
         </p>
       </div>
     );
@@ -43,32 +43,43 @@ export default async function EmbedWidgetPage({
         </p>
         <p className="mt-1.5 max-w-xs text-xs leading-relaxed text-zinc-400">
           Add <code className="font-mono text-amber-300">SUPABASE_SECRET_KEY</code> to{" "}
-          <code className="font-mono">.env.local</code> to activate public visitor chat
-          on this embedded assistant.
+          your environment variables to activate public visitor chat on this vault.
         </p>
       </div>
     );
   }
 
   const admin = createAdminClient();
-  const [{ data: profile }, { count: sourceCount }] = await Promise.all([
-    admin
-      .from("profiles")
-      .select("id, plan, widget_title, widget_greeting, widget_brand_label")
-      .eq("id", userId)
-      .single(),
-    admin
-      .from("knowledge_sources")
-      .select("id", { count: "exact", head: true })
-      .eq("user_id", userId),
-  ]);
 
-  if (!profile) {
+  // Look up by vault ID first; fall back to legacy user_id default vault
+  let { data: vault } = await admin
+    .from("vaults")
+    .select(
+      "id, user_id, widget_title, widget_greeting, widget_brand_label, require_email_gate"
+    )
+    .eq("id", vaultId)
+    .maybeSingle();
+
+  if (!vault) {
+    const legacy = await admin
+      .from("vaults")
+      .select(
+        "id, user_id, widget_title, widget_greeting, widget_brand_label, require_email_gate"
+      )
+      .eq("user_id", vaultId)
+      .order("is_default", { ascending: false })
+      .order("created_at", { ascending: true })
+      .limit(1)
+      .maybeSingle();
+    vault = legacy.data;
+  }
+
+  if (!vault) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-[#09090B] p-6 text-center text-zinc-300">
         <AlertCircle className="h-8 w-8 text-zinc-500" />
         <p className="mt-3 text-sm font-medium text-zinc-100">
-          Assistant not found
+          Vault assistant not found
         </p>
         <p className="mt-1 text-xs text-zinc-500">
           This embed widget does not exist or has been removed.
@@ -77,19 +88,28 @@ export default async function EmbedWidgetPage({
     );
   }
 
-  const showBranding =
-    profile.plan === "pro" ? Boolean(profile.widget_brand_label) : true;
+  const [{ data: profile }, { count: sourceCount }] = await Promise.all([
+    admin.from("profiles").select("plan").eq("id", vault.user_id).maybeSingle(),
+    admin
+      .from("knowledge_sources")
+      .select("id", { count: "exact", head: true })
+      .eq("vault_id", vault.id),
+  ]);
+
+  const plan = profile?.plan === "pro" ? "pro" : "free";
+  const showBranding = plan === "pro" ? Boolean(vault.widget_brand_label) : true;
 
   return (
     <EmbedChat
       config={{
-        userId: profile.id,
-        title: profile.widget_title || "ContextVault Assistant",
+        vaultId: vault.id,
+        title: vault.widget_title || "ContextVault Assistant",
         greeting:
-          profile.widget_greeting ||
+          vault.widget_greeting ||
           "Ask me anything based on my knowledge base.",
         showBranding,
-        plan: profile.plan === "pro" ? "pro" : "free",
+        requireEmailGate: Boolean(vault.require_email_gate),
+        plan,
         hasKnowledge: (sourceCount ?? 0) > 0,
       }}
     />

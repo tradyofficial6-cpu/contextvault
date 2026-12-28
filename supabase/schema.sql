@@ -529,3 +529,98 @@ create trigger trg_saved_prompts_touch
   before update on public.saved_prompts
   for each row
   execute function public.touch_updated_at();
+
+-- =============================================================================
+-- ContextVault v2.0 Additions (Multi-Vault, API Keys, Analytics, Leads, BYOK)
+-- =============================================================================
+
+create table if not exists public.vaults (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  name text not null default 'Default Vault',
+  description text,
+  is_default boolean not null default false,
+  widget_title text not null default 'ContextVault Assistant',
+  widget_greeting text not null default 'Ask me anything based on my knowledge base.',
+  widget_system_prompt text not null default 'You are a helpful AI assistant grounded strictly in the provided knowledge base context. Answer concisely, be accurate, and cite source titles like [Source Title]. If the context does not contain the answer, say so clearly.',
+  widget_brand_label boolean not null default true,
+  require_email_gate boolean not null default false,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists vaults_user_created_idx on public.vaults (user_id, created_at asc);
+alter table public.vaults enable row level security;
+revoke all on public.vaults from public, anon, authenticated;
+grant select, insert, update, delete on public.vaults to authenticated;
+grant all on public.vaults to service_role;
+
+drop policy if exists "Users can view own vaults" on public.vaults;
+create policy "Users can view own vaults" on public.vaults for select to authenticated using ((select auth.uid()) = user_id);
+drop policy if exists "Users can insert own vaults" on public.vaults;
+create policy "Users can insert own vaults" on public.vaults for insert to authenticated with check ((select auth.uid()) = user_id);
+drop policy if exists "Users can update own vaults" on public.vaults;
+create policy "Users can update own vaults" on public.vaults for update to authenticated using ((select auth.uid()) = user_id) with check ((select auth.uid()) = user_id);
+drop policy if exists "Users can delete own vaults" on public.vaults;
+create policy "Users can delete own vaults" on public.vaults for delete to authenticated using ((select auth.uid()) = user_id);
+
+create table if not exists public.api_keys (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  name text not null,
+  key_prefix text not null,
+  key_hash text not null unique,
+  last_used_at timestamptz,
+  revoked_at timestamptz,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists api_keys_user_created_idx on public.api_keys (user_id, created_at desc);
+alter table public.api_keys enable row level security;
+revoke all on public.api_keys from public, anon, authenticated;
+grant select (id, user_id, name, key_prefix, last_used_at, revoked_at, created_at) on public.api_keys to authenticated;
+grant insert (user_id, name, key_prefix, key_hash) on public.api_keys to authenticated;
+grant update (revoked_at) on public.api_keys to authenticated;
+grant delete on public.api_keys to authenticated;
+grant all on public.api_keys to service_role;
+
+create table if not exists public.vault_query_logs (
+  id uuid primary key default gen_random_uuid(),
+  vault_id uuid not null references public.vaults(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  conversation_id uuid references public.conversations(id) on delete set null,
+  source text not null default 'embed' check (source in ('embed', 'api', 'dashboard')),
+  query text not null,
+  top_similarity float,
+  visitor_email text,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists vault_query_logs_vault_created_idx on public.vault_query_logs (vault_id, created_at desc);
+alter table public.vault_query_logs enable row level security;
+
+create table if not exists public.vault_leads (
+  id uuid primary key default gen_random_uuid(),
+  vault_id uuid not null references public.vaults(id) on delete cascade,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  email text not null,
+  session_id text,
+  created_at timestamptz not null default now()
+);
+
+create unique index if not exists vault_leads_vault_email_uniq on public.vault_leads (vault_id, lower(email));
+alter table public.vault_leads enable row level security;
+
+create table if not exists public.user_ai_settings (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  preferred_provider text not null default 'default' check (preferred_provider in ('default', 'openai', 'google', 'groq')),
+  openai_api_key_enc text,
+  google_api_key_enc text,
+  groq_api_key_enc text,
+  openai_key_hint text,
+  google_key_hint text,
+  groq_key_hint text,
+  updated_at timestamptz not null default now()
+);
+
+alter table public.user_ai_settings enable row level security;

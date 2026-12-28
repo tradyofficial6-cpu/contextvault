@@ -1,5 +1,4 @@
 import { NextResponse } from "next/server";
-import * as cheerio from "cheerio";
 import { extractText } from "unpdf";
 import { getVerifiedUser } from "@/lib/supabase/server";
 import { chunkText } from "@/lib/chunker";
@@ -7,108 +6,100 @@ import { embedDocumentChunks, vectorToPgString } from "@/lib/ai";
 import {
   FREE_SOURCE_LIMIT,
   MAX_UPLOAD_BYTES,
-  MAX_URL_BYTES,
 } from "@/lib/constants";
-import { validateSafePublicUrl } from "@/lib/url-safety";
-import type { SourceType } from "@/types/database";
+import {
+  extractTextFromUrl,
+  isLikelySitemapUrl,
+  MAX_SITEMAP_URLS,
+  parseSitemapUrls,
+} from "@/lib/scraper";
+import { isValidUuid } from "@/lib/format";
+import type { KnowledgeSource, SourceType } from "@/types/database";
+import type { SupabaseClient } from "@supabase/supabase-js";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
 
-async function extractTextFromUrl(rawUrl: string): Promise<{
+async function persistSourceAndChunks(args: {
+  supabase: SupabaseClient;
+  userId: string;
+  vaultId: string;
+  title: string;
   text: string;
-  pageTitle: string;
-  finalUrl: string;
-}> {
-  const safeUrl = await validateSafePublicUrl(rawUrl);
+  sourceType: SourceType;
+  sourceUrl: string | null;
+  fileName: string | null;
+}): Promise<KnowledgeSource> {
+  if (args.text.length < 20) {
+    throw new Error(
+      "Could not extract enough readable text (minimum 20 characters)."
+    );
+  }
 
-  const response = await fetch(safeUrl.toString(), {
-    method: "GET",
-    redirect: "manual",
-    signal: AbortSignal.timeout(12000),
-    headers: {
-      "User-Agent": "ContextVaultBot/1.0 (+https://contextvault.app)",
-      Accept: "text/html,text/plain,text/markdown;q=0.9,*/*;q=0.5",
+  const chunks = chunkText(args.text, 800, 150, 150);
+  if (chunks.length === 0) {
+    throw new Error("No text chunks could be created from this source.");
+  }
+
+  const { embeddings, modelName } = await embedDocumentChunks(
+    chunks.map((c) => c.content)
+  );
+
+  const { data: source, error: sourceError } = await args.supabase
+    .from("knowledge_sources")
+    .insert({
+      user_id: args.userId,
+      vault_id: args.vaultId,
+      title: args.title.slice(0, 120),
+      source_type: args.sourceType,
+      source_url: args.sourceUrl,
+      file_name: args.fileName,
+      char_count: args.text.length,
+      chunk_count: chunks.length,
+      embedding_model: modelName,
+      last_synced_at: args.sourceType === "url" ? new Date().toISOString() : null,
+    })
+    .select("*")
+    .single();
+
+  if (sourceError || !source) {
+    throw new Error(sourceError?.message ?? "Failed to create knowledge source.");
+  }
+
+  const chunkRows = chunks.map((chunk, idx) => ({
+    source_id: source.id,
+    vault_id: args.vaultId,
+    user_id: args.userId,
+    chunk_index: chunk.index,
+    content: chunk.content,
+    metadata: {
+      title: args.title.slice(0, 120),
+      source_type: args.sourceType,
+      source_url: args.sourceUrl,
+      file_name: args.fileName,
+      chunk_index: chunk.index,
     },
-  });
+    embedding: vectorToPgString(embeddings[idx]),
+  }));
 
-  // Handle up to 1 safe redirect explicitly after re-validating SSRF rules
-  let targetRes = response;
-  let finalUrl = safeUrl.toString();
+  const insertBatchSize = 50;
+  for (let i = 0; i < chunkRows.length; i += insertBatchSize) {
+    const slice = chunkRows.slice(i, i + insertBatchSize);
+    const { error: chunkError } = await args.supabase
+      .from("context_chunks")
+      .insert(slice);
 
-  if (
-    response.status >= 300 &&
-    response.status < 400 &&
-    response.headers.get("location")
-  ) {
-    const redirected = new URL(response.headers.get("location")!, safeUrl);
-    const validatedRedirect = await validateSafePublicUrl(redirected.toString());
-    finalUrl = validatedRedirect.toString();
-    targetRes = await fetch(finalUrl, {
-      method: "GET",
-      redirect: "error",
-      signal: AbortSignal.timeout(12000),
-      headers: {
-        "User-Agent": "ContextVaultBot/1.0 (+https://contextvault.app)",
-        Accept: "text/html,text/plain,text/markdown;q=0.9,*/*;q=0.5",
-      },
-    });
+    if (chunkError) {
+      await args.supabase
+        .from("knowledge_sources")
+        .delete()
+        .eq("id", source.id)
+        .eq("user_id", args.userId);
+      throw new Error(`Failed to store vector chunks: ${chunkError.message}`);
+    }
   }
 
-  if (!targetRes.ok) {
-    throw new Error(`URL returned HTTP ${targetRes.status}.`);
-  }
-
-  const contentType = (targetRes.headers.get("content-type") || "").toLowerCase();
-  if (
-    !contentType.includes("text/") &&
-    !contentType.includes("application/xhtml") &&
-    !contentType.includes("application/json")
-  ) {
-    throw new Error(`Unsupported content type: ${contentType || "unknown"}.`);
-  }
-
-  const arrayBuffer = await targetRes.arrayBuffer();
-  if (arrayBuffer.byteLength > MAX_URL_BYTES) {
-    throw new Error("The fetched page exceeds the 2 MB size limit.");
-  }
-
-  const rawBody = new TextDecoder("utf-8").decode(arrayBuffer);
-
-  if (contentType.includes("text/plain") || contentType.includes("text/markdown")) {
-    return {
-      text: rawBody.trim(),
-      pageTitle: new URL(finalUrl).hostname,
-      finalUrl,
-    };
-  }
-
-  const $ = cheerio.load(rawBody);
-  const pageTitle =
-    $("title").first().text().replace(/\s+/g, " ").trim() ||
-    $("h1").first().text().replace(/\s+/g, " ").trim() ||
-    new URL(finalUrl).hostname;
-
-  // Strip non-content boilerplate before extracting readable text
-  $(
-    "script, style, noscript, iframe, svg, canvas, nav, footer, header, aside, form, button"
-  ).remove();
-
-  const mainContent = $("main, article, [role='main']").first();
-  const root = mainContent.length > 0 ? mainContent : $("body");
-
-  const blocks: string[] = [];
-  root.find("h1, h2, h3, h4, p, li, pre, td, th, blockquote").each((_, el) => {
-    const line = $(el).text().replace(/\s+/g, " ").trim();
-    if (line.length >= 2) blocks.push(line);
-  });
-
-  const extracted =
-    blocks.length > 0
-      ? blocks.join("\n\n")
-      : root.text().replace(/\s+/g, " ").trim();
-
-  return { text: extracted, pageTitle, finalUrl };
+  return source as KnowledgeSource;
 }
 
 export async function POST(req: Request) {
@@ -117,49 +108,82 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
-  // Enforce Free-tier source limit (Pro has unlimited)
-  const [{ data: profile }, { count: sourceCount }] = await Promise.all([
-    auth.supabase
-      .from("profiles")
-      .select("plan")
-      .eq("id", auth.id)
-      .single(),
-    auth.supabase
-      .from("knowledge_sources")
-      .select("id", { count: "exact", head: true })
-      .eq("user_id", auth.id),
-  ]);
+  const [{ data: profile }, { count: sourceCount }, { data: byokRow }] =
+    await Promise.all([
+      auth.supabase.from("profiles").select("plan").eq("id", auth.id).single(),
+      auth.supabase
+        .from("knowledge_sources")
+        .select("id", { count: "exact", head: true })
+        .eq("user_id", auth.id),
+      auth.supabase
+        .from("user_ai_settings")
+        .select("preferred_provider, openai_key_hint, google_key_hint, groq_key_hint")
+        .eq("user_id", auth.id)
+        .maybeSingle(),
+    ]);
 
-  if (profile?.plan !== "pro" && (sourceCount ?? 0) >= FREE_SOURCE_LIMIT) {
+  const isPro = profile?.plan === "pro";
+  const hasByok = Boolean(
+    byokRow &&
+      byokRow.preferred_provider !== "default" &&
+      ((byokRow.preferred_provider === "openai" && byokRow.openai_key_hint) ||
+        (byokRow.preferred_provider === "google" && byokRow.google_key_hint) ||
+        (byokRow.preferred_provider === "groq" && byokRow.groq_key_hint))
+  );
+  const currentSources = sourceCount ?? 0;
+
+  if (!isPro && !hasByok && currentSources >= FREE_SOURCE_LIMIT) {
     return NextResponse.json(
       {
-        error: `Free plan supports up to ${FREE_SOURCE_LIMIT} knowledge sources. Delete a source or upgrade to Pro for unlimited documents and URLs.`,
+        error: `Free plan supports up to ${FREE_SOURCE_LIMIT} knowledge sources. Delete a source, configure BYOK in Settings, or upgrade to Pro.`,
       },
       { status: 403 }
     );
   }
 
-  let title = "";
-  let text = "";
-  let sourceType: SourceType = "text";
-  let sourceUrl: string | null = null;
-  let fileName: string | null = null;
+  const remainingQuota =
+    isPro || hasByok ? MAX_SITEMAP_URLS : Math.max(0, FREE_SOURCE_LIMIT - currentSources);
+
+  const resolveVaultId = async (supplied: unknown): Promise<string | null> => {
+    if (typeof supplied === "string" && isValidUuid(supplied)) {
+      const { data: v } = await auth.supabase
+        .from("vaults")
+        .select("id")
+        .eq("id", supplied)
+        .eq("user_id", auth.id)
+        .maybeSingle();
+      if (v?.id) return v.id;
+    }
+    const { data: fallback } = await auth.supabase
+      .from("vaults")
+      .select("id")
+      .eq("user_id", auth.id)
+      .order("is_default", { ascending: false })
+      .order("created_at", { ascending: true })
+      .limit(1)
+      .maybeSingle();
+    return fallback?.id ?? null;
+  };
 
   try {
     const contentType = (req.headers.get("content-type") || "").toLowerCase();
 
+    // 1. Multipart file upload (.txt, .md, .pdf)
     if (contentType.includes("multipart/form-data")) {
       const formData = await req.formData();
       const uploaded = formData.get("file");
       const suppliedTitle = formData.get("title");
+      const vaultId = await resolveVaultId(formData.get("vaultId"));
 
+      if (!vaultId) {
+        return NextResponse.json({ error: "Vault not found." }, { status: 400 });
+      }
       if (!(uploaded instanceof File)) {
         return NextResponse.json(
           { error: "Please attach a .txt, .md, or .pdf file." },
           { status: 400 }
         );
       }
-
       if (uploaded.size === 0) {
         return NextResponse.json({ error: "Uploaded file is empty." }, { status: 400 });
       }
@@ -170,10 +194,10 @@ export async function POST(req: Request) {
         );
       }
 
-      fileName = uploaded.name.slice(0, 180);
-      sourceType = "file";
+      const fileName = uploaded.name.slice(0, 180);
       const lowerName = fileName.toLowerCase();
       const bytes = new Uint8Array(await uploaded.arrayBuffer());
+      let text = "";
 
       if (lowerName.endsWith(".pdf")) {
         const result = await extractText(bytes, { mergePages: true });
@@ -187,134 +211,143 @@ export async function POST(req: Request) {
         );
       }
 
-      title =
+      const title =
         typeof suppliedTitle === "string" && suppliedTitle.trim()
           ? suppliedTitle.trim().slice(0, 120)
           : fileName.replace(/\.(txt|md|pdf)$/i, "").slice(0, 120) || fileName;
-    } else {
-      const body = await req.json().catch(() => null);
-      if (!body || typeof body !== "object") {
-        return NextResponse.json({ error: "Invalid request body." }, { status: 400 });
+
+      const source = await persistSourceAndChunks({
+        supabase: auth.supabase,
+        userId: auth.id,
+        vaultId,
+        title,
+        text,
+        sourceType: "file",
+        sourceUrl: null,
+        fileName,
+      });
+
+      return NextResponse.json({ source, sources: [source] }, { status: 201 });
+    }
+
+    // 2. JSON body (single URL, sitemap.xml, or raw pasted text)
+    const body = await req.json().catch(() => null);
+    if (!body || typeof body !== "object") {
+      return NextResponse.json({ error: "Invalid request body." }, { status: 400 });
+    }
+
+    const vaultId = await resolveVaultId(body.vaultId);
+    if (!vaultId) {
+      return NextResponse.json({ error: "Vault not found." }, { status: 400 });
+    }
+
+    if (body.type === "url" || typeof body.url === "string") {
+      const rawUrl = typeof body.url === "string" ? body.url.trim() : "";
+      if (!rawUrl) {
+        return NextResponse.json({ error: "URL is required." }, { status: 400 });
       }
 
-      if (body.type === "url" || typeof body.url === "string") {
-        const rawUrl = typeof body.url === "string" ? body.url.trim() : "";
-        if (!rawUrl) {
-          return NextResponse.json({ error: "URL is required." }, { status: 400 });
+      // Detect sitemap.xml crawling mode
+      if (isLikelySitemapUrl(rawUrl)) {
+        const crawlLimit = Math.min(MAX_SITEMAP_URLS, Math.max(1, remainingQuota));
+        const pageUrls = await parseSitemapUrls(rawUrl, crawlLimit);
+
+        const createdSources: KnowledgeSource[] = [];
+        const failed: Array<{ url: string; reason: string }> = [];
+
+        for (const pageUrl of pageUrls) {
+          try {
+            const scraped = await extractTextFromUrl(pageUrl);
+            if (scraped.text.length < 20) {
+              failed.push({ url: pageUrl, reason: "Insufficient readable text" });
+              continue;
+            }
+            const source = await persistSourceAndChunks({
+              supabase: auth.supabase,
+              userId: auth.id,
+              vaultId,
+              title: scraped.pageTitle || new URL(pageUrl).pathname || pageUrl,
+              text: scraped.text,
+              sourceType: "url",
+              sourceUrl: scraped.finalUrl,
+              fileName: null,
+            });
+            createdSources.push(source);
+          } catch (err) {
+            failed.push({
+              url: pageUrl,
+              reason: err instanceof Error ? err.message : "Failed to index",
+            });
+          }
         }
 
-        const scraped = await extractTextFromUrl(rawUrl);
-        text = scraped.text;
-        sourceType = "url";
-        sourceUrl = scraped.finalUrl;
-        title =
-          typeof body.title === "string" && body.title.trim()
-            ? body.title.trim().slice(0, 120)
-            : scraped.pageTitle.slice(0, 120);
-      } else {
-        text = typeof body.text === "string" ? body.text.trim() : "";
-        sourceType = "text";
-        title =
-          typeof body.title === "string" && body.title.trim()
-            ? body.title.trim().slice(0, 120)
-            : "Untitled Note";
+        if (createdSources.length === 0) {
+          return NextResponse.json(
+            {
+              error: `Sitemap found ${pageUrls.length} URL(s), but none could be indexed.`,
+              failed,
+            },
+            { status: 400 }
+          );
+        }
+
+        return NextResponse.json(
+          {
+            source: createdSources[0],
+            sources: createdSources,
+            sitemap: {
+              discovered: pageUrls.length,
+              indexed: createdSources.length,
+              failed,
+            },
+          },
+          { status: 201 }
+        );
       }
+
+      // Single webpage URL
+      const scraped = await extractTextFromUrl(rawUrl);
+      const title =
+        typeof body.title === "string" && body.title.trim()
+          ? body.title.trim().slice(0, 120)
+          : scraped.pageTitle.slice(0, 120);
+
+      const source = await persistSourceAndChunks({
+        supabase: auth.supabase,
+        userId: auth.id,
+        vaultId,
+        title,
+        text: scraped.text,
+        sourceType: "url",
+        sourceUrl: scraped.finalUrl,
+        fileName: null,
+      });
+
+      return NextResponse.json({ source, sources: [source] }, { status: 201 });
     }
+
+    // Raw text note
+    const text = typeof body.text === "string" ? body.text.trim() : "";
+    const title =
+      typeof body.title === "string" && body.title.trim()
+        ? body.title.trim().slice(0, 120)
+        : "Untitled Note";
+
+    const source = await persistSourceAndChunks({
+      supabase: auth.supabase,
+      userId: auth.id,
+      vaultId,
+      title,
+      text,
+      sourceType: "text",
+      sourceUrl: null,
+      fileName: null,
+    });
+
+    return NextResponse.json({ source, sources: [source] }, { status: 201 });
   } catch (err) {
     const message =
-      err instanceof Error ? err.message : "Failed to extract text from input.";
+      err instanceof Error ? err.message : "Failed to index knowledge source.";
     return NextResponse.json({ error: message }, { status: 400 });
   }
-
-  if (text.length < 20) {
-    return NextResponse.json(
-      {
-        error:
-          "Could not extract enough readable text (minimum 20 characters). Scanned image-only PDFs are not supported without OCR.",
-      },
-      { status: 400 }
-    );
-  }
-
-  const chunks = chunkText(text, 800, 150, 150);
-  if (chunks.length === 0) {
-    return NextResponse.json(
-      { error: "No text chunks could be created from this source." },
-      { status: 400 }
-    );
-  }
-
-  let embeddings: number[][];
-  let modelName: string;
-  try {
-    const result = await embedDocumentChunks(chunks.map((c) => c.content));
-    embeddings = result.embeddings;
-    modelName = result.modelName;
-  } catch (err) {
-    const message =
-      err instanceof Error ? err.message : "Failed to generate vector embeddings.";
-    return NextResponse.json({ error: message }, { status: 500 });
-  }
-
-  // Create source record
-  const { data: source, error: sourceError } = await auth.supabase
-    .from("knowledge_sources")
-    .insert({
-      user_id: auth.id,
-      title,
-      source_type: sourceType,
-      source_url: sourceUrl,
-      file_name: fileName,
-      char_count: text.length,
-      chunk_count: chunks.length,
-      embedding_model: modelName,
-    })
-    .select("*")
-    .single();
-
-  if (sourceError || !source) {
-    return NextResponse.json(
-      { error: sourceError?.message ?? "Failed to create knowledge source." },
-      { status: 500 }
-    );
-  }
-
-  // Insert chunks in batches so PostgREST payloads stay crisp
-  const chunkRows = chunks.map((chunk, idx) => ({
-    source_id: source.id,
-    user_id: auth.id,
-    chunk_index: chunk.index,
-    content: chunk.content,
-    metadata: {
-      title,
-      source_type: sourceType,
-      source_url: sourceUrl,
-      file_name: fileName,
-      chunk_index: chunk.index,
-    },
-    embedding: vectorToPgString(embeddings[idx]),
-  }));
-
-  const insertBatchSize = 50;
-  for (let i = 0; i < chunkRows.length; i += insertBatchSize) {
-    const slice = chunkRows.slice(i, i + insertBatchSize);
-    const { error: chunkError } = await auth.supabase
-      .from("context_chunks")
-      .insert(slice);
-
-    if (chunkError) {
-      // Roll back the source row so we don't leave partial/empty indexed sources
-      await auth.supabase
-        .from("knowledge_sources")
-        .delete()
-        .eq("id", source.id)
-        .eq("user_id", auth.id);
-      return NextResponse.json(
-        { error: `Failed to store vector chunks: ${chunkError.message}` },
-        { status: 500 }
-      );
-    }
-  }
-
-  return NextResponse.json({ source }, { status: 201 });
 }

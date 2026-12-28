@@ -6,6 +6,7 @@ import {
   createGroundedStream,
   embedSearchQuery,
   encodeHeaderJson,
+  resolveUserChatConfig,
   vectorToPgString,
 } from "@/lib/ai";
 import { DEFAULT_SYSTEM_PROMPT } from "@/lib/constants";
@@ -42,7 +43,6 @@ export async function POST(req: Request) {
   if (!rawMessage) {
     return NextResponse.json({ error: "Message text is required." }, { status: 400 });
   }
-
   if (rawMessage.length > 8000) {
     return NextResponse.json(
       { error: "Message is too long (maximum 8,000 characters)." },
@@ -50,7 +50,12 @@ export async function POST(req: Request) {
     );
   }
 
-  // Resolve or create conversation
+  // Resolve target vault
+  let vaultId =
+    typeof body.vaultId === "string" && isValidUuid(body.vaultId)
+      ? body.vaultId
+      : null;
+
   let conversationId =
     typeof body.conversationId === "string" && isValidUuid(body.conversationId)
       ? body.conversationId
@@ -64,7 +69,7 @@ export async function POST(req: Request) {
   if (conversationId) {
     const { data: existingConv, error: convError } = await auth.supabase
       .from("conversations")
-      .select("id, title, system_prompt")
+      .select("id, vault_id, title, system_prompt")
       .eq("id", conversationId)
       .eq("user_id", auth.id)
       .single();
@@ -73,6 +78,7 @@ export async function POST(req: Request) {
       return NextResponse.json({ error: "Conversation not found." }, { status: 404 });
     }
 
+    vaultId = existingConv.vault_id;
     currentTitle = existingConv.title;
     if (typeof body.systemPrompt !== "string" || !body.systemPrompt.trim()) {
       systemPrompt = existingConv.system_prompt;
@@ -84,11 +90,31 @@ export async function POST(req: Request) {
         .eq("user_id", auth.id);
     }
   } else {
+    if (!vaultId) {
+      const { data: defVault } = await auth.supabase
+        .from("vaults")
+        .select("id")
+        .eq("user_id", auth.id)
+        .order("is_default", { ascending: false })
+        .order("created_at", { ascending: true })
+        .limit(1)
+        .maybeSingle();
+      vaultId = defVault?.id ?? null;
+    }
+
+    if (!vaultId) {
+      return NextResponse.json(
+        { error: "No vault found. Create a vault first." },
+        { status: 400 }
+      );
+    }
+
     currentTitle = truncateTitle(rawMessage, 52);
     const { data: createdConv, error: createError } = await auth.supabase
       .from("conversations")
       .insert({
         user_id: auth.id,
+        vault_id: vaultId,
         title: currentTitle,
         system_prompt: systemPrompt,
         is_embed: false,
@@ -106,37 +132,68 @@ export async function POST(req: Request) {
     conversationId = createdConv.id;
   }
 
-  // Atomically check & increment monthly quota via Postgres RPC
-  const { data: quotaRows, error: quotaError } = await auth.supabase.rpc(
-    "consume_my_message_quota"
-  );
+  // Resolve BYOK config — bypasses monthly free quota when active
+  const chatConfig = await resolveUserChatConfig(auth.supabase, auth.id);
+  let usageHeader: {
+    messages_used: number;
+    message_limit: number;
+    plan: "free" | "pro";
+    byok?: boolean;
+  } | null = null;
 
-  if (quotaError) {
-    return NextResponse.json(
-      { error: `Could not verify message quota: ${quotaError.message}` },
-      { status: 500 }
+  if (!chatConfig.isByok) {
+    const { data: quotaRows, error: quotaError } = await auth.supabase.rpc(
+      "consume_my_message_quota"
     );
-  }
 
-  const quota = Array.isArray(quotaRows) ? quotaRows[0] : quotaRows;
-  if (!quota || !quota.allowed) {
-    return NextResponse.json(
-      {
-        error: `You have reached your monthly limit of ${
-          quota?.message_limit ?? 50
-        } AI messages. Upgrade to Pro for 2,000 messages/month.`,
-        code: "QUOTA_EXCEEDED",
-        usage: {
-          messages_used: quota?.messages_used ?? 0,
-          message_limit: quota?.message_limit ?? 50,
-          plan: quota?.plan ?? "free",
+    if (quotaError) {
+      return NextResponse.json(
+        { error: `Could not verify message quota: ${quotaError.message}` },
+        { status: 500 }
+      );
+    }
+
+    const quota = Array.isArray(quotaRows) ? quotaRows[0] : quotaRows;
+    if (!quota || !quota.allowed) {
+      return NextResponse.json(
+        {
+          error: `You have reached your monthly limit of ${
+            quota?.message_limit ?? 50
+          } AI messages. Add your own API key in Settings (BYOK) or upgrade to Pro for 2,000 messages/month.`,
+          code: "QUOTA_EXCEEDED",
+          usage: {
+            messages_used: quota?.messages_used ?? 0,
+            message_limit: quota?.message_limit ?? 50,
+            plan: quota?.plan ?? "free",
+          },
         },
-      },
-      { status: 429 }
-    );
+        { status: 429 }
+      );
+    }
+
+    usageHeader = {
+      messages_used: quota.messages_used,
+      message_limit: quota.message_limit,
+      plan: quota.plan === "pro" ? "pro" : "free",
+      byok: false,
+    };
+  } else {
+    const { data: profile } = await auth.supabase
+      .from("profiles")
+      .select("messages_used, message_limit, plan")
+      .eq("id", auth.id)
+      .single();
+    if (profile) {
+      usageHeader = {
+        messages_used: profile.messages_used,
+        message_limit: profile.message_limit,
+        plan: profile.plan === "pro" ? "pro" : "free",
+        byok: true,
+      };
+    }
   }
 
-  // Embed query and run pgvector match_context search (top 5 chunks)
+  // Embed query and run vault-scoped pgvector match_context search (top 5 chunks)
   let matchedChunks: MatchedChunk[] = [];
   try {
     const queryEmbedding = await embedSearchQuery(rawMessage);
@@ -147,6 +204,7 @@ export async function POST(req: Request) {
         match_threshold: 0.25,
         match_count: 5,
         p_user_id: auth.id,
+        p_vault_id: vaultId,
       }
     );
 
@@ -160,9 +218,25 @@ export async function POST(req: Request) {
   }
 
   const citations = buildCitations(matchedChunks);
+  const topSimilarity =
+    citations.length > 0
+      ? Math.max(...citations.map((c) => c.similarity))
+      : null;
+
+  // Log query analytics for knowledge gaps tracking
+  if (vaultId) {
+    await auth.supabase.from("vault_query_logs").insert({
+      vault_id: vaultId,
+      user_id: auth.id,
+      conversation_id: conversationId,
+      source: "dashboard",
+      query: rawMessage,
+      top_similarity: topSimilarity,
+    });
+  }
+
   const ragSystemPrompt = buildRagSystemPrompt(systemPrompt, matchedChunks);
 
-  // Fetch recent conversation history from Postgres (max 14 turns)
   const { data: historyRows } = await auth.supabase
     .from("messages")
     .select("role, content")
@@ -172,17 +246,16 @@ export async function POST(req: Request) {
     .limit(14);
 
   const history: Array<{ role: "user" | "assistant"; content: string }> = [
-    ...((historyRows ?? [])
+    ...(historyRows ?? [])
       .reverse()
       .filter((m) => m.role === "user" || m.role === "assistant")
       .map((m) => ({
         role: m.role as "user" | "assistant",
         content: m.content,
-      }))),
+      })),
     { role: "user", content: rawMessage },
   ];
 
-  // Persist user message right away
   await auth.supabase.from("messages").insert({
     conversation_id: conversationId,
     user_id: auth.id,
@@ -191,7 +264,6 @@ export async function POST(req: Request) {
     sources: [],
   });
 
-  // Update conversation title if it was still the default placeholder
   const nextTitle =
     currentTitle === "New Conversation" ? truncateTitle(rawMessage, 52) : currentTitle;
   await auth.supabase
@@ -200,10 +272,10 @@ export async function POST(req: Request) {
     .eq("id", conversationId)
     .eq("user_id", auth.id);
 
-  // Stream AI response and persist assistant reply on finish
   const result = createGroundedStream({
     systemPrompt: ragSystemPrompt,
     history,
+    chatConfig,
     onFinish: async (finalText) => {
       if (!finalText.trim()) return;
       await auth.supabase.from("messages").insert({
@@ -221,17 +293,15 @@ export async function POST(req: Request) {
     },
   });
 
-  return result.toTextStreamResponse({
-    headers: {
-      "X-ContextVault-Conversation-Id": conversationId,
-      "X-ContextVault-Conversation-Title": encodeHeaderJson(nextTitle),
-      "X-ContextVault-Sources": encodeHeaderJson(citations),
-      "X-ContextVault-Usage": encodeHeaderJson({
-        messages_used: quota.messages_used,
-        message_limit: quota.message_limit,
-        plan: quota.plan,
-      }),
-      "Cache-Control": "no-store",
-    },
-  });
+  const headers: Record<string, string> = {
+    "X-ContextVault-Conversation-Id": conversationId,
+    "X-ContextVault-Conversation-Title": encodeHeaderJson(nextTitle),
+    "X-ContextVault-Sources": encodeHeaderJson(citations),
+    "Cache-Control": "no-store",
+  };
+  if (usageHeader) {
+    headers["X-ContextVault-Usage"] = encodeHeaderJson(usageHeader);
+  }
+
+  return result.toTextStreamResponse({ headers });
 }

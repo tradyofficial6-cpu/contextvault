@@ -7,6 +7,7 @@ import {
   createGroundedStream,
   embedSearchQuery,
   encodeHeaderJson,
+  resolveUserChatConfig,
   vectorToPgString,
 } from "@/lib/ai";
 import { checkRateLimit } from "@/lib/rate-limit";
@@ -37,13 +38,18 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: "Invalid request body." }, { status: 400 });
   }
 
-  const ownerId = typeof body.userId === "string" ? body.userId.trim() : "";
-  if (!isValidUuid(ownerId)) {
+  const rawTargetId =
+    typeof body.vaultId === "string"
+      ? body.vaultId.trim()
+      : typeof body.userId === "string"
+        ? body.userId.trim()
+        : "";
+
+  if (!isValidUuid(rawTargetId)) {
     return NextResponse.json({ error: "Invalid assistant ID." }, { status: 400 });
   }
 
-  // Public anti-abuse rate limit: 20 messages per minute per visitor IP + assistant
-  const rl = checkRateLimit(`embed:${ownerId}:${ip}`, 20, 60_000);
+  const rl = checkRateLimit(`embed:${rawTargetId}:${ip}`, 20, 60_000);
   if (!rl.ok) {
     return NextResponse.json(
       { error: "Too many messages. Please wait a moment and try again." },
@@ -62,6 +68,11 @@ export async function POST(req: Request) {
     );
   }
 
+  const visitorEmail =
+    typeof body.visitorEmail === "string" && body.visitorEmail.includes("@")
+      ? body.visitorEmail.trim().toLowerCase().slice(0, 180)
+      : null;
+
   const sessionId =
     typeof body.sessionId === "string" && body.sessionId.trim()
       ? body.sessionId.trim().slice(0, 80)
@@ -73,45 +84,70 @@ export async function POST(req: Request) {
 
   const admin = createAdminClient();
 
-  // Verify owner exists and load widget settings
-  const { data: owner, error: ownerError } = await admin
-    .from("profiles")
-    .select("id, widget_system_prompt, widget_title")
-    .eq("id", ownerId)
-    .single();
+  // Look up vault by id first; fall back to legacy user_id default vault lookup
+  let { data: vault } = await admin
+    .from("vaults")
+    .select("id, user_id, widget_system_prompt, widget_title, require_email_gate")
+    .eq("id", rawTargetId)
+    .maybeSingle();
 
-  if (ownerError || !owner) {
-    return NextResponse.json({ error: "Assistant not found." }, { status: 404 });
+  if (!vault) {
+    const legacy = await admin
+      .from("vaults")
+      .select("id, user_id, widget_system_prompt, widget_title, require_email_gate")
+      .eq("user_id", rawTargetId)
+      .order("is_default", { ascending: false })
+      .order("created_at", { ascending: true })
+      .limit(1)
+      .maybeSingle();
+    vault = legacy.data;
   }
 
-  // Count this visitor message against the owner's monthly quota atomically
-  const { data: quotaRows, error: quotaError } = await admin.rpc(
-    "consume_message_quota",
-    { p_user_id: ownerId }
-  );
+  if (!vault) {
+    return NextResponse.json({ error: "Vault assistant not found." }, { status: 404 });
+  }
 
-  if (quotaError) {
+  if (vault.require_email_gate && !visitorEmail) {
     return NextResponse.json(
-      { error: "Could not verify assistant availability." },
-      { status: 500 }
+      { error: "Please enter your email address before starting the chat." },
+      { status: 403 }
     );
   }
 
-  const quota = Array.isArray(quotaRows) ? quotaRows[0] : quotaRows;
-  if (!quota || !quota.allowed) {
-    return NextResponse.json(
-      { error: "This assistant has reached its monthly message limit." },
-      { status: 429 }
+  const ownerId = vault.user_id;
+  const vaultId = vault.id;
+
+  // Check owner's BYOK settings — bypasses monthly free quota when active
+  const chatConfig = await resolveUserChatConfig(admin, ownerId);
+
+  if (!chatConfig.isByok) {
+    const { data: quotaRows, error: quotaError } = await admin.rpc(
+      "consume_message_quota",
+      { p_user_id: ownerId }
     );
+
+    if (quotaError) {
+      return NextResponse.json(
+        { error: "Could not verify assistant availability." },
+        { status: 500 }
+      );
+    }
+
+    const quota = Array.isArray(quotaRows) ? quotaRows[0] : quotaRows;
+    if (!quota || !quota.allowed) {
+      return NextResponse.json(
+        { error: "This assistant has reached its monthly message limit." },
+        { status: 429 }
+      );
+    }
   }
 
-  // Create or validate embed conversation (strictly scoped to ownerId + is_embed)
   if (conversationId) {
     const { data: existingConv } = await admin
       .from("conversations")
       .select("id")
       .eq("id", conversationId)
-      .eq("user_id", ownerId)
+      .eq("vault_id", vaultId)
       .eq("is_embed", true)
       .single();
 
@@ -125,8 +161,9 @@ export async function POST(req: Request) {
       .from("conversations")
       .insert({
         user_id: ownerId,
+        vault_id: vaultId,
         title: `Embed: ${truncateTitle(message, 40)}`,
-        system_prompt: owner.widget_system_prompt,
+        system_prompt: vault.widget_system_prompt,
         is_embed: true,
         visitor_session_id: sessionId,
       })
@@ -136,7 +173,6 @@ export async function POST(req: Request) {
     conversationId = createdConv?.id ?? null;
   }
 
-  // Run pgvector RAG search scoped to the widget owner
   let matchedChunks: MatchedChunk[] = [];
   try {
     const queryEmbedding = await embedSearchQuery(message);
@@ -147,6 +183,7 @@ export async function POST(req: Request) {
         match_threshold: 0.25,
         match_count: 5,
         p_user_id: ownerId,
+        p_vault_id: vaultId,
       }
     );
 
@@ -158,7 +195,22 @@ export async function POST(req: Request) {
   }
 
   const citations = buildCitations(matchedChunks);
-  // Only expose public-safe citation metadata (never raw chunk contents)
+  const topSimilarity =
+    citations.length > 0
+      ? Math.max(...citations.map((c) => c.similarity))
+      : null;
+
+  // Persist analytics log (powers top questions + knowledge gaps < 0.72)
+  await admin.from("vault_query_logs").insert({
+    vault_id: vaultId,
+    user_id: ownerId,
+    conversation_id: conversationId,
+    source: "embed",
+    query: message,
+    top_similarity: topSimilarity,
+    visitor_email: visitorEmail,
+  });
+
   const publicCitations = citations.map((c) => ({
     id: c.id,
     source_id: c.source_id,
@@ -169,11 +221,10 @@ export async function POST(req: Request) {
   }));
 
   const ragSystemPrompt = buildRagSystemPrompt(
-    owner.widget_system_prompt,
+    vault.widget_system_prompt,
     matchedChunks
   );
 
-  // Pull recent embed turns if continuing a conversation
   const historyRows = conversationId
     ? (
         await admin
@@ -210,6 +261,7 @@ export async function POST(req: Request) {
   const result = createGroundedStream({
     systemPrompt: ragSystemPrompt,
     history,
+    chatConfig,
     onFinish: async (finalText) => {
       if (!conversationId || !finalText.trim()) return;
       await admin.from("messages").insert({

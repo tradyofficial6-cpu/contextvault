@@ -1,5 +1,6 @@
 export type PlanTier = "free" | "pro";
 export type SourceType = "file" | "url" | "text";
+export type ByokProvider = "default" | "openai" | "google" | "groq";
 
 export interface Profile {
   id: string;
@@ -20,8 +21,24 @@ export interface Profile {
   updated_at: string;
 }
 
+export interface Vault {
+  id: string;
+  user_id: string;
+  name: string;
+  description: string | null;
+  is_default: boolean;
+  widget_title: string;
+  widget_greeting: string;
+  widget_system_prompt: string;
+  widget_brand_label: boolean;
+  require_email_gate: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface KnowledgeSource {
   id: string;
+  vault_id: string;
   user_id: string;
   title: string;
   source_type: SourceType;
@@ -30,6 +47,7 @@ export interface KnowledgeSource {
   char_count: number;
   chunk_count: number;
   embedding_model: string;
+  last_synced_at: string | null;
   created_at: string;
 }
 
@@ -45,6 +63,7 @@ export interface SourceCitation {
 
 export interface Conversation {
   id: string;
+  vault_id: string;
   user_id: string;
   title: string;
   system_prompt: string;
@@ -74,11 +93,71 @@ export interface SavedPrompt {
   updated_at: string;
 }
 
+export interface ApiKeyRecord {
+  id: string;
+  user_id: string;
+  name: string;
+  key_prefix: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+  created_at: string;
+}
+
+export interface VaultQueryLog {
+  id: string;
+  vault_id: string;
+  user_id: string;
+  conversation_id: string | null;
+  source: "embed" | "api" | "dashboard";
+  query: string;
+  top_similarity: number | null;
+  visitor_email: string | null;
+  created_at: string;
+}
+
+export interface VaultLead {
+  id: string;
+  vault_id: string;
+  user_id: string;
+  email: string;
+  session_id: string | null;
+  created_at: string;
+}
+
+export interface ByokSettingsSummary {
+  preferred_provider: ByokProvider;
+  has_openai: boolean;
+  has_google: boolean;
+  has_groq: boolean;
+  openai_key_hint: string | null;
+  google_key_hint: string | null;
+  groq_key_hint: string | null;
+  byok_active: boolean;
+}
+
+export interface VaultAnalytics {
+  totalEmbedMessages: number;
+  totalApiQueries: number;
+  totalLeads: number;
+  knowledgeGapCount: number;
+  topQuestions: Array<{ query: string; count: number; avgSimilarity: number | null }>;
+  knowledgeGaps: Array<{
+    id: string;
+    query: string;
+    top_similarity: number | null;
+    source: string;
+    visitor_email: string | null;
+    created_at: string;
+  }>;
+  leads: VaultLead[];
+}
+
 export interface PublicWidgetConfig {
-  userId: string;
+  vaultId: string;
   title: string;
   greeting: string;
   showBranding: boolean;
+  requireEmailGate: boolean;
   plan: PlanTier;
   hasKnowledge: boolean;
 }

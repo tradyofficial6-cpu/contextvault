@@ -20,6 +20,9 @@ import { MarkdownRenderer } from "@/components/markdown";
 import type { ChatMessage, SourceCitation } from "@/types/database";
 
 interface ChatTabProps {
+  vaultId: string;
+  vaultName: string;
+  byokActive: boolean;
   conversationId: string | null;
   systemPrompt: string;
   messages: ChatMessage[];
@@ -67,6 +70,9 @@ function nextTempId(prefix: string): string {
 }
 
 export function ChatTab({
+  vaultId,
+  vaultName,
+  byokActive,
   conversationId,
   systemPrompt,
   messages,
@@ -163,6 +169,7 @@ export function ChatTab({
         headers: { "Content-Type": "application/json" },
         signal: controller.signal,
         body: JSON.stringify({
+          vaultId,
           conversationId,
           message: content,
           systemPrompt,
@@ -322,8 +329,13 @@ export function ChatTab({
                 <Sparkles className="h-6 w-6" />
               </div>
               <h2 className="mt-4 text-lg font-semibold text-zinc-100">
-                Chat with your personal context
+                Chat with {vaultName}
               </h2>
+              {byokActive && (
+                <span className="mt-2 inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-300">
+                  BYOK active · Unlimited quota
+                </span>
+              )}
               <p className="mt-1.5 max-w-md text-sm text-zinc-400">
                 {sourceCount > 0
                   ? `${sourceCount} knowledge source${
